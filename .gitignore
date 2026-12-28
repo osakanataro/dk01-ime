@@ -1,0 +1,9 @@
+/build/
+/engine/target/
+/local.sh
+*.keystore
+*.jks
+# 絵を作り直すときだけ要る(取り方は NOTES.md)
+/third/noto-emoji/*.ttf
+__pycache__/
+.DS_Store

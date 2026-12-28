@@ -1,0 +1,183 @@
+package lab.dk01.ime;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.StatFs;
+import android.util.Log;
+import java.io.*;
+import java.util.*;
+
+/** 変換役(Rust の dkime)を子プロセスとして動かし、1 行ずつやり取りする。 */
+class Engine {
+    static class Cand { String text, reading; int left, right; Cand(String t, String r, int a, int b) { text = t; reading = r; left = a; right = b; } }
+    static class Segment { String reading; List<Cand> cands = new ArrayList<Cand>(); int at; boolean changed; Cand now() { return cands.get(at); } }
+
+    // 入力の本体と設定画面が、同じ変換役を使う。最後に使い終えた側が止める
+    private static Engine shared;
+    private static int users;
+    private final HandlerThread helper = new HandlerThread("dkime");
+    final Handler work;
+
+    static synchronized Engine open(Context c) {
+        if (users++ == 0) shared = new Engine(c.getApplicationContext());
+        return shared;
+    }
+    synchronized static void release() {
+        if (--users > 0) return;
+        shared.helper.getLooper().quit();
+        shared.close();
+        shared = null;
+    }
+
+    private final Context c;
+    private java.lang.Process proc;
+    private BufferedReader in;
+    private Writer out;
+    volatile String state = "辞書を準備しています";
+    private volatile boolean closed;
+
+    private Engine(Context c) {
+        this.c = c;
+        helper.start();
+        work = new Handler(helper.getLooper());
+        work.post(new Runnable() { public void run() { prepare(); } });
+    }
+
+    /** 初めてのときは辞書を本体へ写す。 */
+    private void prepare() {
+        try {
+            File bin = c.getFileStreamPath("dkime"), dict = c.getFileStreamPath("dict.bin");
+            copy(c.getAssets().open("dkime"), bin);
+            java.lang.Runtime.getRuntime().exec(new String[] {"chmod", "700", bin.getPath()}).waitFor();
+            File from = new File(Environment.getExternalStorageDirectory(), "dkime/dict.bin");
+            // 端末の時計は電池が切れると 1980 年に戻るので、新旧の比較は当てにならない。写した元の大きさと日時を覚えておく
+            new File(dict.getPath() + ".part").delete();
+            SharedPreferences memo = c.getSharedPreferences("dict", 0);
+            String id = from.length() + ":" + from.lastModified();
+            if (from.isFile() && (!dict.isFile() || !id.equals(memo.getString("from", "")))) {
+                StatFs fs = new StatFs(c.getFilesDir().getPath());
+                if ((long) fs.getAvailableBlocks() * fs.getBlockSize() < from.length() + (4 << 20)) dict.delete();   // 2 つは置けない
+                copy(new FileInputStream(from), dict);
+                memo.edit().putString("from", id).commit();
+            }
+            if (!dict.isFile()) { state = "SD カードの dkime/dict.bin がありません"; return; }
+            synchronized (this) { start(); }
+            convert("へんかん", null);   // 最初の 1 回は辞書を読み込むので遅い。先に済ませる
+            state = null;
+        } catch (Exception e) { state = "変換を始められません: " + e.getMessage(); Log.w("dkime", "準備", e); }
+    }
+
+    private static void copy(InputStream in, File to) throws IOException {
+        File part = new File(to.getPath() + ".part");
+        try {
+            FileOutputStream o = new FileOutputStream(part);
+            try {
+                byte[] b = new byte[65536];
+                for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
+                o.getFD().sync();
+            } finally { o.close(); }
+        } catch (IOException e) { part.delete(); throw e; } finally { in.close(); }
+        if (!part.renameTo(to)) throw new IOException("置き換えられない: " + to);
+    }
+
+    private void start() throws IOException {
+        stop();
+        if (closed) return;
+        proc = java.lang.Runtime.getRuntime().exec(new String[] {c.getFileStreamPath("dkime").getPath(), c.getFileStreamPath("dict.bin").getPath(), c.getFileStreamPath("learned.tsv").getPath()});
+        in = new BufferedReader(new InputStreamReader(proc.getInputStream(), "UTF-8"), 8192);
+        out = new OutputStreamWriter(proc.getOutputStream(), "UTF-8");
+    }
+    private void stop() { if (proc != null) { proc.destroy(); proc = null; in = null; out = null; } }
+    synchronized void close() { closed = true; stop(); }
+
+    private synchronized List<String> ask(String line) {
+        for (int i = 0; i < 2 && !closed; i++) {
+            try {
+                if (proc == null) { if (state != null) return null; start(); }
+                out.write(line + "\n");
+                out.flush();
+                List<String> r = new ArrayList<String>();
+                for (String s; (s = in.readLine()) != null; ) { if (s.equals(".")) return r; r.add(s); }
+            } catch (IOException e) { Log.w("dkime", "変換役が落ちた", e); }
+            stop();   // もう一度だけ起こし直す
+        }
+        return null;
+    }
+
+    private static Cand cand(String s, String reading) {
+        int a = s.indexOf(','), b = s.indexOf(',', a + 1);
+        return new Cand(s.substring(b + 1), reading, Integer.parseInt(s.substring(0, a)), Integer.parseInt(s.substring(a + 1, b)));
+    }
+
+    /** 変換できないときは、読みのままの 1 文節を返す。 */
+    List<Segment> convert(String reading, String fixed) {
+        List<Segment> out = new ArrayList<Segment>();
+        List<String> r = ask("C\t" + reading + (fixed == null ? "" : "\t" + fixed));
+        if (r != null) for (String l : r) {
+            String[] f = l.split("\t");
+            Segment s = new Segment();
+            s.reading = f[1];
+            for (int i = 2; i < f.length; i++) s.cands.add(cand(f[i], f[1]));
+            out.add(s);
+        }
+        if (out.isEmpty()) {
+            Segment s = new Segment();
+            s.reading = reading;
+            s.cands.add(new Cand(reading, reading, 0, 0));
+            s.cands.add(new Cand(kata(reading), reading, 0, 0));
+            out.add(s);
+        }
+        return out;
+    }
+
+    List<Cand> predict(String start) {
+        List<Cand> out = new ArrayList<Cand>();
+        List<String> r = ask("P\t" + start);
+        if (r != null) for (String l : r) { int t = l.indexOf('\t'); out.add(cand(l.substring(t + 1), l.substring(0, t))); }
+        return out;
+    }
+
+    void learn(Cand x, boolean picked) {
+        if (x.left == 0 || x.reading.length() == 0) return;
+        ask("L\t" + x.reading + "\t" + x.text + "\t" + x.left + "\t" + x.right + "\t" + (picked ? 1 : 0));
+    }
+
+    // ---- 設定画面から ----
+
+    /** 登録した単語。{読み, 表記, 種類} */
+    List<String[]> words() { return rows("U", 3); }
+    /** 覚えた言葉。{読み, 表記} */
+    List<String[]> learned() { return rows("H", 2); }
+    boolean add(String reading, String text, boolean verb) { return ok("A\t" + reading + "\t" + text + "\t" + (verb ? "s" : "n")); }
+    boolean remove(String reading, String text) { return ok("D\t" + reading + "\t" + text); }
+    boolean forget(String reading, String text) { return ok("F\t" + reading + "\t" + text); }
+    boolean forgetAll() { return ok("X"); }
+
+    private boolean ok(String line) {
+        List<String> r = ask(line);
+        if (r != null && !r.isEmpty()) Log.w("dkime", r.get(0));
+        return r != null && r.isEmpty();
+    }
+    private List<String[]> rows(String line, int n) {
+        List<String> r = ask(line);
+        if (r == null) return null;
+        List<String[]> out = new ArrayList<String[]>(r.size());
+        for (String s : r) { String[] f = s.split("\t"); if (f.length == n) out.add(f); }
+        return out;
+    }
+
+    static String hira(String s) {
+        char[] a = s.toCharArray();
+        for (int i = 0; i < a.length; i++) if (a[i] >= 'ァ' && a[i] <= 'ヶ') a[i] -= 0x60;
+        return new String(a);
+    }
+
+    static String kata(String s) {
+        char[] a = s.toCharArray();
+        for (int i = 0; i < a.length; i++) if (a[i] >= 'ぁ' && a[i] <= 'ゖ') a[i] += 0x60;
+        return new String(a);
+    }
+}
