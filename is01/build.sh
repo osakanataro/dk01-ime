@@ -9,13 +9,14 @@ BT=$SDK/build-tools/debian; JAR=$SDK/platforms/android-23/android.jar; O=build/i
 [ -f "$JAR" ] || { echo "Android SDK がありません: $SDK" >&2; exit 1; }
 # 鍵が違うと上書きで入れられず、学習と登録単語が消える。勝手に作り直さない
 [ -f "$KEYSTORE" ] || { echo "署名の鍵がありません: $KEYSTORE" >&2; exit 1; }
+[ -f build/english.txt ] || ./english.sh
 if [ -d "$RUST/rustup" ]; then export RUSTUP_HOME=$RUST/rustup CARGO_HOME=$RUST/cargo PATH=$RUST/cargo/bin:$PATH; fi
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT      # 秘密鍵を一時的に取り出すので、必ず消す
 rm -rf "$O"; mkdir -p "$O"/{classes,gen,assets}
 
 sh engine/build.sh
-cp engine/target/armv7-unknown-linux-musleabi/release/dkime assets/{signs.txt,emoji.txt,emoji.jet} "$O/assets/"
-{ cat LICENSE; printf '\n========================================\n'; cat NOTICE; printf '\n======== Noto Emoji\n'; cat third/noto-emoji/LICENSE; printf '\n======== Rust, musl\n'; cat third/rust/NOTICE.txt; } > "$O/assets/licenses.txt"
+cp engine/target/armv7-unknown-linux-musleabi/release/dkime assets/{signs.txt,emoji.txt,emoji.jet} build/english.txt "$O/assets/"
+{ cat LICENSE; printf '\n========================================\n'; cat NOTICE; printf '\n======== Noto Emoji\n'; cat third/noto-emoji/LICENSE; printf '\n======== english.txt\n'; cat third/english-words/PROVENANCE.md; echo; cat third/english-words/SCOWL-Copyright.txt; printf '\n======== Rust, musl\n'; cat third/rust/NOTICE.txt; } > "$O/assets/licenses.txt"
 
 LIBS=$(find "${SDK%/usr/lib/android-sdk}" -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)
 bt() { LD_LIBRARY_PATH=$LIBS "$BT/$1" "${@:2}"; }

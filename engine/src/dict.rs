@@ -23,15 +23,20 @@ fn cut<T>(b: &'static [u8]) -> &'static [T] {
     unsafe { std::slice::from_raw_parts(b.as_ptr() as *const T, b.len() / std::mem::size_of::<T>()) }
 }
 
+/// ファイルを、読むだけの形でメモリに割り当てる。len が 0 なら終わりまで。
+pub fn map(path: &str, off: usize, len: usize) -> std::io::Result<&'static [u8]> {
+    let f = std::fs::File::open(path)?;
+    let len = if len == 0 { f.metadata()?.len() as usize - off } else { len };
+    let slack = off % 4096;
+    let p = unsafe { mmap(std::ptr::null_mut(), len + slack, 1, 2, f.as_raw_fd(), (off - slack) as i64) };
+    if p as isize == -1 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe { std::slice::from_raw_parts(p.add(slack), len) })
+}
+
 impl Dict {
     /// off: ファイルの中で辞書が始まる位置。APK の中を直接読むために使う。
     pub fn open(path: &str, off: usize, len: usize) -> std::io::Result<Dict> {
-        let f = std::fs::File::open(path)?;
-        let len = if len == 0 { f.metadata()?.len() as usize - off } else { len };
-        let slack = off % 4096;
-        let p = unsafe { mmap(std::ptr::null_mut(), len + slack, 1, 2, f.as_raw_fd(), (off - slack) as i64) };
-        if p as isize == -1 { return Err(std::io::Error::last_os_error()); }
-        let b: &'static [u8] = unsafe { std::slice::from_raw_parts(p.add(slack), len) };
+        let b = map(path, off, len)?;
         if &b[..4] != b"DKJ1" { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "辞書ではない")); }
         let head: &[u32] = cut(&b[8..8 + 14 * 8]);
         let part = |i: usize| &b[head[i * 2] as usize..(head[i * 2] + head[i * 2 + 1]) as usize];

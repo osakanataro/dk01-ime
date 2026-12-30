@@ -12,7 +12,7 @@ import java.util.*;
 
 /** 変換役(Rust の dkime)を子プロセスとして動かし、1 行ずつやり取りする。 */
 class Engine {
-    static class Cand { String text, reading; int left, right; Cand(String t, String r, int a, int b) { text = t; reading = r; left = a; right = b; } }
+    static class Cand { String text, reading; int left, right; boolean english; Cand(String t, String r, int a, int b) { text = t; reading = r; left = a; right = b; } }
     static class Segment { String reading; List<Cand> cands = new ArrayList<Cand>(); int at; boolean changed; Cand now() { return cands.get(at); } }
 
     // 入力の本体と設定画面が、同じ変換役を使う。最後に使い終えた側が止める
@@ -52,6 +52,7 @@ class Engine {
             File bin = c.getFileStreamPath("dkime"), dict = c.getFileStreamPath("dict.bin");
             copy(c.getAssets().open("dkime"), bin);
             java.lang.Runtime.getRuntime().exec(new String[] {"chmod", "700", bin.getPath()}).waitFor();
+            english();
             File from = new File(Environment.getExternalStorageDirectory(), "dkime/dict.bin");
             // 端末の時計は電池が切れると 1980 年に戻るので、新旧の比較は当てにならない。写した元の大きさと日時を覚えておく
             new File(dict.getPath() + ".part").delete();
@@ -68,6 +69,15 @@ class Engine {
             convert("へんかん", null);   // 最初の 1 回は辞書を読み込むので遅い。先に済ませる
             state = null;
         } catch (Exception e) { state = "変換を始められません: " + e.getMessage(); Log.w("dkime", "準備", e); }
+    }
+
+    /** 英単語の一覧を本体へ写す。無くても、英単語の予測が出ないだけで済む。 */
+    private void english() {
+        try {
+            InputStream in = c.getAssets().open("english.txt");
+            File to = c.getFileStreamPath("english.txt");
+            if (to.length() == in.available()) in.close(); else copy(in, to);
+        } catch (IOException e) { Log.w("dkime", "英単語の一覧が使えない", e); }
     }
 
     private static void copy(InputStream in, File to) throws IOException {
@@ -144,6 +154,22 @@ class Engine {
         if (x.left == 0 || x.reading.length() == 0) return;
         ask("L\t" + x.reading + "\t" + x.text + "\t" + x.left + "\t" + x.right + "\t" + (picked ? 1 : 0));
     }
+
+    /** 区切り直して確定した所を、1 つの語として覚える。 */
+    void join(Lessons.Joined x) {
+        ask("J\t" + x.reading + "\t" + x.text + "\t" + x.first.left + "\t" + x.last.right + "\t" + x.last.reading + "\t" + x.last.text);
+    }
+
+    /** 打ちかけの英単語の続き。reading は覚えるときのつづり、text は大文字と小文字を合わせた形。 */
+    List<Cand> english(String start) {
+        List<Cand> out = new ArrayList<Cand>();
+        List<String> r = ask("W\t" + start);
+        if (r != null) for (String l : r) { int t = l.indexOf('\t'); Cand x = cand(l.substring(t + 1), l.substring(0, t)); x.english = true; out.add(x); }
+        return out;
+    }
+
+    /** 英単語は、つづりを小文字にしたものを読みとして覚える。 */
+    void learnEnglish(Cand x) { ask("L\t" + x.reading.toLowerCase(Locale.US) + "\t" + x.reading + "\t" + x.left + "\t" + x.right + "\t1"); }
 
     // ---- 設定画面から ----
 

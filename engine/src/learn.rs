@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-pub struct Item { pub reading: String, pub text: String, pub lid: u16, pub rid: u16, pub cost: i32, picked: u32, used: u64, pub user: Option<char>, pub learned: bool }
+pub struct Item { pub reading: String, pub text: String, pub lid: u16, pub rid: u16, pub cost: i32, picked: u32, chosen: u64, used: u64, pub user: Option<char>, pub learned: bool }
 
 impl Item {
     /// 選び直した読みは強く、登録しただけの単語は少し控えめに。1 文字の読みは別の語を壊しやすいので弱め。
@@ -39,7 +39,7 @@ impl Learn {
                 if f.len() == 5 { if let (Ok(a), Ok(b)) = (f[2].parse(), f[3].parse()) { l.put(f[0], f[1], a, b, f[4] == "1"); let n = l.last; l.items[n].learned = true; } }
             }
         }
-        if l.lines > MOST * 2 { let _ = l.pack(); }
+        if l.lines > MOST * 3 { let _ = l.pack(); }
         l
     }
 
@@ -50,7 +50,7 @@ impl Learn {
         let id = match ids.iter().find(|&&i| self.items[i as usize].text == text) {
             Some(&i) => i,
             None => {
-                self.items.push(Item { reading: reading.into(), text: text.into(), lid, rid, cost: 0, picked: 0, used: 0, user: None, learned: false });
+                self.items.push(Item { reading: reading.into(), text: text.into(), lid, rid, cost: 0, picked: 0, chosen: 0, used: 0, user: None, learned: false });
                 ids.push(self.items.len() as u32 - 1);
                 self.items.len() as u32 - 1
             }
@@ -58,7 +58,7 @@ impl Learn {
         let x = &mut self.items[id as usize];
         x.used = self.clock;
         if x.user.is_none() { x.lid = lid; x.rid = rid; }
-        if picked { x.picked += 1; }
+        if picked { x.picked += 1; x.chosen = self.clock; }
         // 同じ読みで別の表記を選び直したら、前に選んだほうは引っ込める
         if picked { for &i in ids.iter() { if i != id { self.items[i as usize].picked = 0; } } }
         for &i in ids.iter() {
@@ -87,11 +87,30 @@ impl Learn {
         v.sort_by_key(|x| x.used);
         let tmp = format!("{}.part", self.path);
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-        for x in &v { writeln!(f, "{}\t{}\t{}\t{}\t{}", x.reading, x.text, x.lid, x.rid, (x.picked > 0) as u8)?; }
+        // 選んだ順と使った順の両方が、読み直したときに元どおりになるように書く
+        let mut log: Vec<(u64, &Item, u8)> = Vec::new();
+        for x in &v {
+            if x.chosen > 0 { log.push((x.chosen, x, 1)); }
+            if x.used > x.chosen { log.push((x.used, x, 0)); }
+        }
+        log.sort_by_key(|e| e.0);
+        for (_, x, picked) in &log { writeln!(f, "{}\t{}\t{}\t{}\t{picked}", x.reading, x.text, x.lid, x.rid)?; }
         f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(tmp, &self.path)?;
-        self.lines = v.len();
+        self.lines = log.len();
         Ok(())
+    }
+
+    /// この読みで選んだことのある語。最後に選んだものから。
+    pub fn chosen(&self, reading: &str) -> Vec<&Item> {
+        let mut v: Vec<&Item> = self.by.get(reading).into_iter().flatten().map(|&i| &self.items[i as usize]).filter(|x| x.chosen > 0).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.chosen));
+        v
+    }
+
+    /// その語を最後に選んだ順番。選んだことがなければ 0。
+    pub fn when(&self, reading: &str, text: &str) -> u64 {
+        self.by.get(reading).into_iter().flatten().map(|&i| &self.items[i as usize]).find(|x| x.text == text).map_or(0, |x| x.chosen)
     }
 
     /// 変換に混ぜるのは、選び直したものだけ。何もせず確定したものまで強めると、誤変換が固まる。
@@ -156,7 +175,22 @@ impl Learn {
     pub fn recent(&self, start: &str, want: usize) -> Vec<&Item> {
         let mut v: Vec<&Item> = self.items.iter().filter(|x| x.reading.starts_with(start) && x.reading.len() > 3).collect();
         v.sort_by_key(|x| std::cmp::Reverse(x.used));
+        // 読みが同じ語どうしは、最後に選んだものを先に
+        for i in 0..v.len() {
+            let mut best = i;
+            for j in i + 1..v.len() { if v[j].reading == v[i].reading && v[j].chosen > v[best].chosen { best = j; } }
+            v.swap(i, best);
+            if i + 1 == want { break; }
+        }
         v.truncate(want);
         v
+    }
+
+    /// 選んだことのある英単語。覚えるときの読みは、つづりを小文字にしたもの。
+    pub fn english(&self, start: &str, want: usize) -> Vec<&str> {
+        let mut v: Vec<&Item> = self.items.iter().filter(|x| x.chosen > 0 && x.reading.starts_with(start) && x.text.to_ascii_lowercase() == x.reading).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.chosen));
+        v.truncate(want);
+        v.into_iter().map(|x| x.text.as_str()).collect()
     }
 }

@@ -10,7 +10,10 @@ struct Node { s: u16, e: u16, lid: u16, rid: u16, cost: i32, at: u32, learned: u
 
 pub struct Segment { pub from: usize, pub to: usize, pub cands: Vec<Cand> }
 #[derive(Clone)]
-pub struct Cand { pub text: String, pub lid: u16, pub rid: u16, pub cost: i32 }
+pub struct Cand { pub text: String, pub lid: u16, pub rid: u16, pub cost: i32, pub stem: Option<Stem> }
+/// 助詞などを除いた語。候補の先頭からの長さ(読みは文字数、表記はバイト数)と、終わりの品詞。
+#[derive(Clone, Copy)]
+pub struct Stem { pub reading: usize, pub text: usize, pub rid: u16 }
 
 /// 使い回す作業場所。打つたびに確保し直さない。
 #[derive(Default)]
@@ -120,6 +123,35 @@ impl Conv {
         else { out.extend(&r[x.s as usize..x.e as usize]); }
     }
 
+    /// 「会議を」の「会議」のように、後ろに付属語だけが続く語。活用の途中では切らない。
+    fn stem(&self, d: &Dict, learn: &Learn, r: &[char], path: &[u32]) -> Option<Stem> {
+        let own = path.iter().rposition(|&k| d.mark(self.nodes[k as usize].lid) & 1 != 0)?;
+        if own + 1 == path.len() || d.mark(self.nodes[path[own] as usize].rid) & 64 == 0 { return None; }
+        let mut text = String::new();
+        for &k in &path[..=own] { self.text(d, learn, r, k, &mut text); }
+        let (a, b) = (&self.nodes[path[0] as usize], &self.nodes[path[own] as usize]);
+        Some(Stem { reading: (b.e - a.s) as usize, text: text.len(), rid: b.rid })
+    }
+
+    /// 候補 text から助詞などを除いた語。前に覚えた語に左右されないよう、辞書だけで調べる。
+    pub fn stem_of(&mut self, d: &Dict, reading: &str, text: &str) -> Option<Stem> {
+        let r: Vec<char> = reading.chars().take(300).collect();
+        let l = self.convert(d, &Learn::default(), &r, &[r.len()], 40);
+        l.first()?.cands.iter().find(|c| c.text == text)?.stem
+    }
+
+    /// 最後に選んだ語を先に。選んだことのない候補は、今の並びのまま後に続く。
+    fn recall(&self, learn: &Learn, r: &[char], s: &mut Segment) {
+        let reading: String = r[s.from..s.to].iter().collect();
+        for x in learn.chosen(&reading) {
+            if s.cands.iter().all(|c| c.text != x.text) { s.cands.push(Cand { text: x.text.clone(), lid: x.lid, rid: x.rid, cost: x.cost, stem: None }); }
+        }
+        s.cands.sort_by_cached_key(|c| {
+            let part = c.stem.map_or(0, |p| learn.when(&r[s.from..s.from + p.reading].iter().collect::<String>(), &c.text[..p.text]));
+            std::cmp::Reverse(part.max(learn.when(&reading, &c.text)))
+        });
+    }
+
     /// 文節の切れ目か。前の語の終わりの品詞と、次の語の始まりの品詞で決める。
     fn cut(&self, d: &Dict, a: &Node, b: &Node) -> bool {
         let (p, q) = (d.mark(a.rid), d.mark(b.lid));
@@ -144,7 +176,9 @@ impl Conv {
             if i == path.len() || hard || soft && self.cut(d, &self.nodes[path[i - 1] as usize], &self.nodes[path[i] as usize]) {
                 let left = if a == 0 { 0 } else { self.nodes[path[a - 1] as usize].rid };
                 let right = if i == path.len() { 0 } else { self.nodes[path[i] as usize].lid };
-                out.push(self.segment(d, learn, r, &path[a..i], left, right, want));
+                let mut s = self.segment(d, learn, r, &path[a..i], left, right, want);
+                self.recall(learn, r, &mut s);
+                out.push(s);
                 a = i;
             }
         }
@@ -154,7 +188,7 @@ impl Conv {
     /// 1 文節の候補。前後の文節を今のままとして、中の並びを安い順に出す。
     fn segment(&self, d: &Dict, learn: &Learn, r: &[char], path: &[u32], left: u16, right: u16, want: usize) -> Segment {
         let (from, to) = (self.nodes[path[0] as usize].s as usize, self.nodes[path[path.len() - 1] as usize].e as usize);
-        let mut top = Cand { text: String::new(), lid: self.nodes[path[0] as usize].lid, rid: self.nodes[path[path.len() - 1] as usize].rid, cost: 0 };
+        let mut top = Cand { text: String::new(), lid: self.nodes[path[0] as usize].lid, rid: self.nodes[path[path.len() - 1] as usize].rid, cost: 0, stem: self.stem(d, learn, r, path) };
         for &k in path { self.text(d, learn, r, k, &mut top.text); }
         let mut cands = vec![top];
         if want > 1 {
@@ -192,12 +226,13 @@ impl Conv {
                 let mut ks = Vec::new();
                 while ways[i][w].node != NONE { ks.push(ways[i][w].node); (i, w) = (ways[i][w].prev.0 as usize, ways[i][w].prev.1 as usize); }
                 let mut text = String::new();
-                for &k in ks.iter().rev() { self.text(d, learn, r, k, &mut text); }
-                if cands.iter().all(|c| c.text != text) { cands.push(Cand { text, lid, rid, cost }); }
+                ks.reverse();
+                for &k in &ks { self.text(d, learn, r, k, &mut text); }
+                if cands.iter().all(|c| c.text != text) { cands.push(Cand { text, lid, rid, cost, stem: self.stem(d, learn, r, &ks) }); }
             }
             let id = d.special[7];
             for text in [r[from..to].iter().collect::<String>(), r[from..to].iter().map(|&c| kata(c)).collect()] {
-                if cands.iter().all(|c| c.text != text) { cands.push(Cand { text, lid: id, rid: id, cost: 9000 }); }
+                if cands.iter().all(|c| c.text != text) { cands.push(Cand { text, lid: id, rid: id, cost: 9000, stem: None }); }
             }
         }
         Segment { from, to, cands }
