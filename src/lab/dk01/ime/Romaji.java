@@ -54,6 +54,23 @@ class Romaji {
         return out.toString();
     }
 
+    /**
+     * caret の前の 1 字を消し、新しい caret を返す。
+     * 「しょうrys」の s を消したら、かなにならずに text へ移っていた ry を打ちかけに戻す。次の a で「りゃ」になる。
+     */
+    int rub(StringBuilder text, int caret) {
+        if (rest.length() > 0) rest = rest.substring(0, rest.length() - 1);
+        else if (caret > 0) text.deleteCharAt(--caret);
+        if (rest.length() > 0) return caret;
+        int from = caret;
+        while (from > 0 && text.charAt(from - 1) >= 'a' && text.charAt(from - 1) <= 'z') from--;
+        if (from > 0 && text.charAt(from - 1) >= 'A' && text.charAt(from - 1) <= 'Z') return caret;   // 「Hel」のような英単語
+        while (from < caret && !HEADS.contains(text.substring(from, caret))) from++;
+        rest = text.substring(from, caret);
+        text.delete(from, caret);
+        return from;
+    }
+
     /** 打ちかけを閉じる。 */
     String finish() {
         String r = rest.equals("n") ? "ん" : rest;

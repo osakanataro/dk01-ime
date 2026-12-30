@@ -340,8 +340,8 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
                 return true;
             case KeyEvent.KEYCODE_DEL:
                 if (hint >= 0) { hint = -1; paint(); return true; }
-                if (romaji.rest.length() > 0) romaji.rest = romaji.rest.substring(0, romaji.rest.length() - 1);
-                else if (caret > 0) text.deleteCharAt(--caret);
+                if (latin && romaji.rest.length() == 0) { if (caret > 0) text.deleteCharAt(--caret); }   // 英字の続きは、ローマ字に戻さない
+                else caret = romaji.rub(text, caret);
                 if (!typing()) { clear(); getCurrentInputConnection().commitText("", 1); paint(); } else typed();
                 return true;
             case KeyEvent.KEYCODE_DPAD_DOWN: if (!hints.isEmpty()) { hint = (hint + 1) % hints.size(); paint(); } return true;
