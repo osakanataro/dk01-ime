@@ -1,6 +1,8 @@
 //! 使う人が選び直した変換と、確定した言葉を覚える。1 行 = 読み、表記、左、右、選び直した回数、使った順。
 use std::collections::HashMap;
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 pub struct Item { pub reading: String, pub text: String, pub lid: u16, pub rid: u16, pub cost: i32, picked: u32, chosen: u64, used: u64, pub user: Option<char>, pub learned: bool }
 
@@ -9,9 +11,21 @@ impl Item {
     fn price(&self) -> i32 { (if self.picked > 0 { 1500 } else { 2500 }) + if self.reading.chars().count() <= 1 { 2000 } else { 0 } }
 }
 
-fn replace(to: &std::path::Path, s: &str) -> std::io::Result<()> {
+/// 打った言葉が入るので、ほかのアプリから読めないようにする。1.6 では、何も指定しないと誰でも読み書きできてしまう。
+fn private() -> std::fs::OpenOptions { let mut o = std::fs::OpenOptions::new(); o.create(true).mode(0o600); o }
+fn lock(p: &Path) { if p.exists() { let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)); } }
+
+/// 途中で電源が落ちるなどして壊れた行は捨て、残りを活かす。
+fn read(p: &Path) -> String {
+    let s = String::from_utf8_lossy(&std::fs::read(p).unwrap_or_default()).into_owned();
+    if !s.contains(['\u{fffd}', '\0']) { return s; }
+    s.lines().filter(|l| !l.contains(['\u{fffd}', '\0'])).map(|l| format!("{l}\n")).collect()
+}
+
+fn replace(to: &Path, s: &str) -> std::io::Result<()> {
     let tmp = to.with_extension("part");
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = private().write(true).truncate(true).open(&tmp)?;
+    lock(&tmp);
     f.write_all(s.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(tmp, to)
@@ -26,18 +40,18 @@ impl Learn {
     /// noun と verbal は、登録した単語に付ける品詞(名詞一般とサ変接続)の番号。
     pub fn open(path: &str, noun: u16, verbal: u16) -> Learn {
         let mut l = Learn { path: path.into(), noun, verbal, ..Default::default() };
+        lock(Path::new(path));
+        lock(&l.user_path());
         for (r, t, k) in l.words() {
             let id = if k == 's' { verbal } else { noun };
             let i = l.put(&r, &t, id, id, false);
             l.items[i].user = Some(k);
             l.items[i].cost = l.items[i].price();
         }
-        if let Ok(s) = std::fs::read_to_string(path) {
-            for line in s.lines() {
-                l.lines += 1;
-                let f: Vec<&str> = line.split('\t').collect();
-                if f.len() == 5 { if let (Ok(a), Ok(b)) = (f[2].parse(), f[3].parse()) { l.put(f[0], f[1], a, b, f[4] == "1"); let n = l.last; l.items[n].learned = true; } }
-            }
+        for line in read(Path::new(path)).lines() {
+            l.lines += 1;
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() == 5 { if let (Ok(a), Ok(b)) = (f[2].parse(), f[3].parse()) { l.put(f[0], f[1], a, b, f[4] == "1"); let n = l.last; l.items[n].learned = true; } }
         }
         if l.lines > MOST * 3 { let _ = l.pack(); }
         l
@@ -73,7 +87,7 @@ impl Learn {
         if reading.is_empty() || reading.contains(['\t', '\n']) || text.contains(['\t', '\n']) { return; }
         let i = self.put(reading, text, lid, rid, picked);
         self.items[i].learned = true;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut f) = private().append(true).open(&self.path) {
             let _ = writeln!(f, "{reading}\t{text}\t{lid}\t{rid}\t{}", picked as u8);
             self.lines += 1;
         }
@@ -86,7 +100,8 @@ impl Learn {
         v.truncate(MOST);
         v.sort_by_key(|x| x.used);
         let tmp = format!("{}.part", self.path);
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        let mut f = std::io::BufWriter::new(private().write(true).truncate(true).open(&tmp)?);
+        lock(Path::new(&tmp));
         // 選んだ順と使った順の両方が、読み直したときに元どおりになるように書く
         let mut log: Vec<(u64, &Item, u8)> = Vec::new();
         for x in &v {
@@ -125,10 +140,10 @@ impl Learn {
 
     // ---- 登録した単語。user.tsv に 1 行 = 読み、表記、種類(n 名詞 / s 「する」が付く) ----
 
-    fn user_path(&self) -> std::path::PathBuf { std::path::Path::new(&self.path).with_file_name("user.tsv") }
+    fn user_path(&self) -> std::path::PathBuf { Path::new(&self.path).with_file_name("user.tsv") }
 
     pub fn words(&self) -> Vec<(String, String, char)> {
-        std::fs::read_to_string(self.user_path()).unwrap_or_default().lines().filter_map(|l| {
+        read(&self.user_path()).lines().filter_map(|l| {
             let f: Vec<&str> = l.split('\t').collect();
             if f.len() == 3 && !f[0].is_empty() && !f[1].is_empty() { Some((f[0].to_string(), f[1].to_string(), if f[2] == "s" { 's' } else { 'n' })) } else { None }
         }).collect()
@@ -152,12 +167,12 @@ impl Learn {
 
     /// 覚えた言葉を 1 つ、None なら全部忘れる。登録した単語は残る。
     pub fn forget(&mut self, one: Option<(&str, &str)>) -> std::io::Result<()> {
-        let old = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let old = read(Path::new(&self.path));
         let s: String = old.lines().filter(|l| match one {
             Some((r, t)) => { let mut f = l.split('\t'); !(f.next() == Some(r) && f.next() == Some(t)) }
             None => false,
         }).map(|l| format!("{l}\n")).collect();
-        replace(std::path::Path::new(&self.path), &s)?;
+        replace(Path::new(&self.path), &s)?;
         self.reload();
         Ok(())
     }

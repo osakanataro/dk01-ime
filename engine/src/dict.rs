@@ -37,10 +37,20 @@ impl Dict {
     /// off: ファイルの中で辞書が始まる位置。APK の中を直接読むために使う。
     pub fn open(path: &str, off: usize, len: usize) -> std::io::Result<Dict> {
         let b = map(path, off, len)?;
-        if &b[..4] != b"DKJ1" { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "辞書ではない")); }
+        let bad = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string()));
+        if b.len() < 8 + 14 * 8 || &b[..4] != b"DKJ1" { return bad("辞書ではない"); }
+        // 辞書は SD から写すので、途中で切れたものや細工したものかもしれない。範囲を確かめずに読む所があるので、先に確かめる
+        for i in 0..14 {
+            let at = |k: usize| u32::from_le_bytes(b[8 + i * 8 + k..12 + i * 8 + k].try_into().unwrap()) as usize;
+            if at(0) % 4 != 0 || at(0).checked_add(at(4)).map_or(true, |end| end > b.len()) { return bad("辞書が壊れている"); }
+        }
         let head: &[u32] = cut(&b[8..8 + 14 * 8]);
         let part = |i: usize| &b[head[i * 2] as usize..(head[i * 2] + head[i * 2 + 1]) as usize];
         let special: &[u16] = cut(part(13));
+        if special.len() < 8 { return bad("辞書が壊れている"); }
+        let width = special[1] as usize;
+        let (rmap, cmap): (&[u16], &[u16]) = (cut(part(9)), cut(part(10)));
+        if cmap.iter().any(|&c| c as usize >= width) || rmap.iter().any(|&r| (r as usize + 1) * width > part(11).len()) { return bad("辞書が壊れている"); }
         Ok(Dict {
             chars: cut(part(0)), first: cut(part(1)), kb: cut(part(2)), kd: cut(part(3)), keys: part(4),
             eb: cut(part(5)), ed: cut(part(6)), ents: part(7), pairs: cut(part(8)), rmap: cut(part(9)), cmap: cut(part(10)),

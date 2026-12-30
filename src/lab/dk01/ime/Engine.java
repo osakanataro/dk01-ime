@@ -20,6 +20,9 @@ class Engine {
     private static int users;
     private final HandlerThread helper = new HandlerThread("dkime");
     final Handler work;
+    private static final int LONGEST = 3000;                    // 返事を待つ長さ(ミリ秒)。5 秒を超えると、OS がアプリの停止とみなす
+    private final HandlerThread guard = new HandlerThread("dkguard");
+    private final Handler watch;
 
     static synchronized Engine open(Context c) {
         if (users++ == 0) shared = new Engine(c.getApplicationContext());
@@ -28,6 +31,7 @@ class Engine {
     synchronized static void release() {
         if (--users > 0) return;
         shared.helper.getLooper().quit();
+        shared.guard.getLooper().quit();
         shared.close();
         shared = null;
     }
@@ -43,6 +47,8 @@ class Engine {
         this.c = c;
         helper.start();
         work = new Handler(helper.getLooper());
+        guard.start();
+        watch = new Handler(guard.getLooper());
         work.post(new Runnable() { public void run() { prepare(); } });
     }
 
@@ -66,8 +72,8 @@ class Engine {
             }
             if (!dict.isFile()) { state = "SD カードの dkime/dict.bin がありません"; return; }
             synchronized (this) { start(); }
-            convert("へんかん", null);   // 最初の 1 回は辞書を読み込むので遅い。先に済ませる
-            state = null;
+            // 最初の 1 回は辞書を読み込むので遅い。先に済ませる
+            state = ask("C\tへんかん") == null && !slow ? "辞書を読めません。dict.bin を入れ直してください" : null;
         } catch (Exception e) { state = "変換を始められません: " + e.getMessage(); Log.w("dkime", "準備", e); }
     }
 
@@ -103,16 +109,25 @@ class Engine {
     private void stop() { if (proc != null) { proc.destroy(); proc = null; in = null; out = null; } }
     synchronized void close() { closed = true; stop(); }
 
+    private volatile boolean slow;   // 返事が遅いので止めた
+
     private synchronized List<String> ask(String line) {
+        slow = false;
         for (int i = 0; i < 2 && !closed; i++) {
+            Runnable kill = null;
             try {
                 if (proc == null) { if (state != null) return null; start(); }
+                // メモリが足りないときなどに返事が来なくても、打っているアプリごと止めない
+                final java.lang.Process p = proc;
+                kill = new Runnable() { public void run() { slow = true; p.destroy(); } };
+                watch.postDelayed(kill, LONGEST);
                 out.write(line + "\n");
                 out.flush();
                 List<String> r = new ArrayList<String>();
                 for (String s; (s = in.readLine()) != null; ) { if (s.equals(".")) return r; r.add(s); }
-            } catch (IOException e) { Log.w("dkime", "変換役が落ちた", e); }
-            stop();   // もう一度だけ起こし直す
+            } catch (IOException e) { Log.w("dkime", "変換役が落ちた", e); } finally { if (kill != null) watch.removeCallbacks(kill); }
+            stop();   // もう一度だけ起こし直す。遅いときは、次に頼まれるまで待つ
+            if (slow) { Log.w("dkime", "変換役の返事が遅いので止めた"); return null; }
         }
         return null;
     }
@@ -133,11 +148,14 @@ class Engine {
             for (int i = 2; i < f.length; i++) s.cands.add(cand(f[i], f[1]));
             out.add(s);
         }
-        if (out.isEmpty()) {
+        // 変換できなかったときは全部、長すぎて変換役が受け取らなかったときは残りを、そのまま付ける
+        int done = 0;
+        for (Segment s : out) done += s.reading.length();
+        if (done < reading.length()) {
             Segment s = new Segment();
-            s.reading = reading;
-            s.cands.add(new Cand(reading, reading, 0, 0));
-            s.cands.add(new Cand(kata(reading), reading, 0, 0));
+            s.reading = reading.substring(done);
+            s.cands.add(new Cand(s.reading, s.reading, 0, 0));
+            s.cands.add(new Cand(kata(s.reading), s.reading, 0, 0));
             out.add(s);
         }
         return out;

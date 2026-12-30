@@ -81,4 +81,24 @@ with tempfile.TemporaryDirectory() as t:
     m.restart(); same([x[2] for x in m.convert('はし')[0][1][:3]], ['橋', '端', '箸'])
     # 一覧が無くても動く
     os.remove(t + '/english.txt'); m.restart(); same(m.words('tom'), []); m.p.stdin.close(); m.p.wait()
+with tempfile.TemporaryDirectory() as t:
+    # ほかのアプリから読めない。前の版が作った、誰でも読めるファイルも直す
+    os.umask(0)
+    for n, l in ('learned.tsv', 'はし\t橋\t1851\t1851\t1\n'), ('user.tsv', 'ほげ\t保毛\tn\n'):
+        open(t + '/' + n, 'w').write(l); os.chmod(t + '/' + n, 0o666)
+    mode = lambda: {n: oct(os.stat(t + '/' + n).st_mode & 0o777) for n in os.listdir(t)}
+    m = Ime(t); m.ask('P', 'はし'); same(set(mode().values()), {'0o600'})
+    os.remove(t + '/learned.tsv'); m.ask('L', 'はし', '箸', 1851, 1851, 1); m.ask('A', 'ふが', '付賀', 'n'); m.ask('F', 'なし', '無し'); same(set(mode().values()), {'0o600'})
+    # 壊れた行があっても、ほかは残る
+    with open(t + '/learned.tsv', 'ab') as f: f.write(b'\xe3\x81\0\0\n' + 'はし\t端\t1851\t1851\t1\n'.encode() + b'\xe3\x81')
+    m.restart(); same([x[2] for x in m.convert('はし')[0][1][:2]], ['端', '箸'])
+    m.ask('F', 'はし', '端'); m.restart(); same(m.tops('はし'), '箸'); m.p.stdin.close(); m.p.wait()
+    # 切れた辞書、細工した辞書では、終わるだけで暴れない
+    good = open(dic, 'rb').read()
+    word = lambda i: int.from_bytes(good[8 + i * 4:12 + i * 4], 'little')
+    cmap = word(20)
+    for bad in (b'', good[:50], good[:len(good) // 2], b'x' * 1000, good[:cmap] + b'\xff\xff' + good[cmap + 2:], good[:12] + b'\xff\xff\xff\x7f' + good[16:]):
+        open(t + '/bad.bin', 'wb').write(bad)
+        r = subprocess.run([exe, t + '/bad.bin', t + '/x.tsv'], input='C\tへんかん\n', capture_output=True, encoding='utf8')
+        same((r.returncode, r.stdout), (1, ''))
 print('engine: ok')

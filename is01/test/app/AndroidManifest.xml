@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="is01.imetest" android:versionCode="1" android:versionName="1">
+<uses-sdk android:minSdkVersion="4" android:targetSdkVersion="4"/>
+<application android:label="IME test"><activity android:name=".Main" android:launchMode="singleTask"><intent-filter><action android:name="android.intent.action.MAIN"/></intent-filter></activity></application></manifest>

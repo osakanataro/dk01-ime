@@ -42,6 +42,10 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
     private int hint = -1;
     private String word = "";                                 // 英字入力のとき、hints のもとになった打ちかけの英単語
     private int turn;
+    private String written = "";                              // アプリに入れてある、打ちかけの文字
+    private String look = "";                                 // それを入れたときの見た目。同じなら入れ直さない。空なら、まだ入れていない
+    private boolean doubt;                                    // 打ちかけの印を、アプリが外したかもしれない
+    private boolean loose;                                    // 印を外す欄らしい。字数が変わらないと知らせが来ないので、印が付いたと分かるまで毎回確かめる
     private boolean open;                                     // 記号と顔文字の一覧を出している
     // シフトと ALT は、押して離すだけで次の 1 字に効く。2 回押すと効いたままになる
     private int shift, alt;                                   // 0 なし 1 次の 1 字 2 固定
@@ -79,12 +83,15 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
     @Override public void onStartInput(EditorInfo e, boolean restarting) {
         super.onStartInput(e, restarting);
         range = e.initialSelStart != e.initialSelEnd;
-        clear();
-        shift = alt = 0;
-        held = shiftHeld = altHeld = false;
         int kind = e.inputType & InputType.TYPE_MASK_CLASS, var = e.inputType & InputType.TYPE_MASK_VARIATION;
         japanese = kind == InputType.TYPE_CLASS_TEXT && var != InputType.TYPE_TEXT_VARIATION_PASSWORD && var != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             && var != InputType.TYPE_TEXT_VARIATION_URI && var != InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS;
+        // 打つたびに文字を入れ直すアプリでは、同じ欄の入力が始め直される。打ちかけの文字が残っていれば、次のキーで続ける
+        if (restarting && japanese && busy() && !range && remains()) { doubt = true; return; }
+        clear();
+        loose = false;
+        shift = alt = 0;
+        held = shiftHeld = altHeld = false;
         guess = prefs.getBoolean("guess", true);
         study = prefs.getBoolean("study", true);
         narrow = prefs.getBoolean("narrow", false);
@@ -108,6 +115,8 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
     @Override public void onUpdateSelection(int os, int oe, int ns, int ne, int cs, int ce) {
         super.onUpdateSelection(os, oe, ns, ne, cs, ce);
         range = ns != ne;
+        doubt = busy() && ce < 0;   // 前の確定の知らせが遅れて届いただけのこともあるので、次のキーで確かめる
+        if (ce >= 0) loose = false;
         if (busy() && ce >= 0 && (ns != ce || ne != ce)) {
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) ic.finishComposingText();
@@ -116,14 +125,34 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         }
     }
 
+    /** 打ちかけの文字が、カーソルの前に残っているか。大文字に直すアプリがあるので、大文字と小文字は区別しない。 */
+    private boolean remains() {
+        InputConnection ic = getCurrentInputConnection();
+        CharSequence s = ic == null || written.length() == 0 ? null : ic.getTextBeforeCursor(written.length(), 0);
+        return s != null && s.toString().equalsIgnoreCase(written);
+    }
+
+    /** 打ちかけの印が外れていたら、いったん消す(この後の paint で入れ直す)。そのまま続けると、同じ文字が重なる。 */
+    private void recover() {
+        if (doubt) loose = true;
+        if (!loose) return;
+        doubt = false;
+        if (!busy()) return;
+        InputConnection ic = getCurrentInputConnection();
+        boolean ok = !range && remains();
+        ic.finishComposingText();
+        if (ok) { ic.deleteSurroundingText(written.length(), 0); look = ""; } else { clear(); paint(); }
+    }
+
     private boolean typing() { return text.length() > 0 || romaji.rest.length() > 0; }
     private boolean busy() { return typing() || segs != null; }
 
     private void clear() {
+        ui.removeCallbacks(spelling);
         text.setLength(0);
-        romaji.rest = "";
+        romaji.rest = written = look = "";
         caret = 0;
-        latin = open = false;
+        doubt = latin = open = false;
         segs = before = null;
         word = "";
         turn++;
@@ -156,7 +185,13 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         if (code == KeyEvent.KEYCODE_SHIFT_LEFT || code == KeyEvent.KEYCODE_SHIFT_RIGHT) { if (e.getRepeatCount() == 0) { shiftHeld = true; held = false; } return super.onKeyDown(code, e); }
         if (code == KeyEvent.KEYCODE_ALT_LEFT || code == KeyEvent.KEYCODE_ALT_RIGHT) { if (e.getRepeatCount() == 0) { altHeld = true; held = false; } return super.onKeyDown(code, e); }
         held = true;
-        if (press(code, e)) { eaten.add(code); return true; }
+        // 確定や取り消しに使ったキーを押し続けても、繰り返しはアプリに渡さない。チャットなら送信されてしまう
+        if (e.getRepeatCount() == 0) eaten.remove(code);
+        else if ((code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_BACK) && eaten.contains(code)) return true;
+        recover();
+        boolean done = press(code, e);
+        if (busy() && look.length() == 0) paint();
+        if (done) { eaten.add(code); return true; }
         return super.onKeyDown(code, e);
     }
 
@@ -192,7 +227,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         if (u <= ' ' || (u & KeyCharacterMap.COMBINING_ACCENT) != 0) return false;
         used();
         if (!kana || !japanese) { quiet(); literal(String.valueOf((char) u)); spell(); return true; }
-        if (segs != null || hint >= 0) commitAll();
+        if (segs != null || hint >= 0) commitOn();
         letter((char) u);
         return true;
     }
@@ -234,7 +269,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         if (guess && japanese && !kana) ui.postDelayed(spelling, 90);
     }
     private final Runnable spelling = new Runnable() { public void run() {
-        if (kana || busy() || open || range) return;
+        if (kana || !japanese || busy() || open || range) return;
         final String w = tail();
         final int me = turn;
         if (w.length() < 2) return;
@@ -322,7 +357,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
             case KeyEvent.KEYCODE_SPACE:
                 used();
                 if (hint >= 0 && hints.get(hint).english) { commitAll(); return literal(" "); }
-                put(romaji.finish());
+                if (!ahead()) put(romaji.finish());
                 turn++;
                 before = null;
                 if (up) { segs = engine.convert(text.toString(), String.valueOf(text.length())); all(Engine.kata(text.toString())); }
@@ -363,6 +398,9 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         return false;
     }
 
+    /** 「ろぐいんできt」の t のように、次の語を打ち始めてから変換したか。変換には入れず、確定した後の入力に回す。 */
+    private boolean ahead() { return romaji.rest.length() > 0 && !romaji.rest.equals("n") && text.length() > 0 && caret == text.length(); }
+
     private void all(String s) {
         Engine.Segment g = segs.get(0);
         for (int i = 0; i < g.cands.size(); i++) if (g.cands.get(i).text.equals(s)) { g.at = i; g.changed = true; }
@@ -376,7 +414,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
             case KeyEvent.KEYCODE_DPAD_UP: pick((s.at + n - 1) % n); return true;
             case KeyEvent.KEYCODE_DPAD_LEFT: if (up) resize(-1); else if (focus > 0) focus--; used(); paint(); return true;
             case KeyEvent.KEYCODE_DPAD_RIGHT: if (up) resize(1); else if (focus < segs.size() - 1) focus++; used(); paint(); return true;
-            case KeyEvent.KEYCODE_ENTER: commitAll(); return true;
+            case KeyEvent.KEYCODE_ENTER: commitOn(); return true;
             case KeyEvent.KEYCODE_BACK: case KeyEvent.KEYCODE_DEL: segs = before = null; caret = text.length(); typed(); return true;
         }
         if (code >= KeyEvent.KEYCODE_1 && code <= KeyEvent.KEYCODE_9 && !up && bar != null) {
@@ -444,6 +482,15 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
 
     // ---- 確定 ----
 
+    /** 変換した所を確定し、残した子音があれば、続けて打てるようにする。 */
+    private void commitOn() {
+        String rest = segs != null ? romaji.rest : "";
+        if (rest.length() > 0) romaji.rest = "";
+        commitAll();
+        if (rest.length() > 0) { romaji.rest = rest; typed(); }
+    }
+
+    /** 見えている形で確定する。 */
     private void commitAll() {
         open = false;
         InputConnection ic = getCurrentInputConnection();
@@ -461,6 +508,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
                 // 区切り直した所は、まとめて 1 つの語として覚える。分けた語は、自分で選んだものだけ
                 if (g.changed || !inside.contains(i)) { done.add(g.now()); picked.add(g.changed); }
             }
+            s.append(romaji.rest);
         } else if (hint >= 0) { s.append(hints.get(hint).text); done.add(hints.get(hint)); picked.add(true); }
         else { put(romaji.finish()); s.append(text); }
         clear();
@@ -474,11 +522,21 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
 
     public void picked(int i) {
         if (getCurrentInputConnection() == null) return;
+        recover();
         if (segs != null) { pick(i); if (focus < segs.size() - 1) { focus++; paint(); } }
         else if (i < hints.size()) { hint = i; if (word.length() > 0) spelt(""); else commitAll(); }
     }
 
     // ---- 見た目 ----
+
+    /** 打ちかけの文字をアプリに入れる。打つたびに文字を入れ直すアプリがあるので、変わらないときは触らない。 */
+    private void compose(InputConnection ic, CharSequence s, String kind) {
+        String now = kind + "\t" + s;
+        if (ic == null || doubt || now.equals(look)) return;
+        written = s.toString();
+        look = now;
+        ic.setComposingText(s, 1);
+    }
 
     private void paint() {
         InputConnection ic = getCurrentInputConnection();
@@ -495,7 +553,10 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
                     s.setSpan(new ForegroundColorSpan(Color.WHITE), a, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
             }
-            if (ic != null) ic.setComposingText(s, 1);
+            int a = s.length();
+            s.append(romaji.rest);
+            if (a < s.length()) s.setSpan(new UnderlineSpan(), a, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            compose(ic, s, "変" + focus);
             for (Engine.Cand c : segs.get(focus).cands) items.add(c.text);
             at = segs.get(focus).at;
         } else if (typing()) {
@@ -506,7 +567,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
             int c = caret + romaji.rest.length();
             // 途中を直しているときは、次に入る場所の文字に色を付ける
             if (hint < 0 && c < all.length()) s.setSpan(new BackgroundColorSpan(0xFF8A6D2B), c, c + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            if (ic != null) ic.setComposingText(s, 1);
+            compose(ic, s, hint >= 0 ? "予" : "打" + caret);
             for (Engine.Cand x : hints) items.add(x.text);
             at = hint;
         } else if (word.length() > 0) {
