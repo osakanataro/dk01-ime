@@ -42,6 +42,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
     private int hint = -1;
     private String word = "";                                 // 英字入力のとき、hints のもとになった打ちかけの英単語
     private int turn;
+    private final Slips slips = new Slips();                  // 打ち直しの記録
     private String written = "";                              // アプリに入れてある、打ちかけの文字
     private String look = "";                                 // それを入れたときの見た目。同じなら入れ直さない。空なら、まだ入れていない
     private boolean doubt;                                    // 打ちかけの印を、アプリが外したかもしれない
@@ -150,7 +151,9 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
     private void clear() {
         ui.removeCallbacks(spelling);
         text.setLength(0);
-        romaji.rest = written = look = "";
+        romaji.clear();
+        slips.drop();
+        written = look = "";
         caret = 0;
         doubt = latin = open = false;
         segs = before = null;
@@ -214,6 +217,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         else if (typing()) { if (typeKey(code, up)) return true; }
         else if (word.length() > 0 && wordKey(code)) return true;
 
+        if (!busy() && !letters(code)) slips.drop();     // ほかの場所での入力と比べない
         if (code == KeyEvent.KEYCODE_SPACE) {
             used();
             if (!kana || !japanese) { quiet(); return literal(" "); }
@@ -231,6 +235,8 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         letter((char) u);
         return true;
     }
+
+    private static boolean letters(int code) { return code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z || code == KeyEvent.KEYCODE_MINUS; }
 
     /** 1 字だけ効かせるシフトと ALT は、ここで切れる。 */
     private void used() { if (shift == 1) shift = 0; if (alt == 1) alt = 0; }
@@ -324,7 +330,7 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
         }
         typed();
     }
-    private void put(String s) { text.insert(caret, s); caret += s.length(); }
+    private void put(String s) { text.insert(caret, s); romaji.put(caret, s); caret += s.length(); }
 
     private void typed() {
         hint = -1;
@@ -375,9 +381,17 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
                 return true;
             case KeyEvent.KEYCODE_DEL:
                 if (hint >= 0) { hint = -1; paint(); return true; }
-                if (latin && romaji.rest.length() == 0) { if (caret > 0) text.deleteCharAt(--caret); }   // 英字の続きは、ローマ字に戻さない
+                slips.draft(romaji.typed(caret));
+                if (latin && romaji.rest.length() == 0) { if (caret > 0) romaji.drop(text, --caret); }   // 英字の続きは、ローマ字に戻さない
                 else caret = romaji.rub(text, caret);
-                if (!typing()) { clear(); getCurrentInputConnection().commitText("", 1); paint(); } else typed();
+                if (!typing()) {
+                    // すべて消して打ち直すこともあるので、消す前のキーは次の入力まで残す
+                    List<String> kept = slips.keep();
+                    clear();
+                    slips.restore(kept);
+                    getCurrentInputConnection().commitText("", 1);
+                    paint();
+                } else typed();
                 return true;
             case KeyEvent.KEYCODE_DPAD_DOWN: if (!hints.isEmpty()) { hint = (hint + 1) % hints.size(); paint(); } return true;
             case KeyEvent.KEYCODE_DPAD_UP: if (hint >= 0) { hint--; paint(); } return true;
@@ -511,8 +525,12 @@ public class Ime extends InputMethodService implements Bar.Tap, Grid.Pick {
             s.append(romaji.rest);
         } else if (hint >= 0) { s.append(hints.get(hint).text); done.add(hints.get(hint)); picked.add(true); }
         else { put(romaji.finish()); s.append(text); }
+        final List<Slips.Slip> found = slips.take(romaji.typed(caret));
         clear();
         ic.commitText(s, 1);
+        if (study && !found.isEmpty()) engine.work.post(new Runnable() { public void run() {
+            try { Slips.add(Engine.slips(Ime.this), found, System.currentTimeMillis() / 1000); } catch (java.io.IOException e) { android.util.Log.w("dkime", "打ち直しを記録できない", e); }
+        } });
         if (study) engine.work.post(new Runnable() { public void run() {
             for (int i = 0; i < done.size(); i++) if (done.get(i).english) engine.learnEnglish(done.get(i)); else engine.learn(done.get(i), picked.get(i));
             for (Lessons.Joined x : joined) engine.join(x);

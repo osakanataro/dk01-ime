@@ -52,8 +52,12 @@ class Engine {
         work.post(new Runnable() { public void run() { prepare(); } });
     }
 
+    /** 続けて作り直されると、前の準備が終わらないうちに次が始まる。同じファイルを取り合わないように、1 つずつ行う。 */
+    private static final Object TURN = new Object();
+    private void prepare() { synchronized (TURN) { if (!closed) prepareNow(); } }
+
     /** 初めてのときは辞書を本体へ写す。 */
-    private void prepare() {
+    private void prepareNow() {
         try {
             File bin = c.getFileStreamPath("dkime"), dict = c.getFileStreamPath("dict.bin");
             copy(c.getAssets().open("dkime"), bin);
@@ -192,6 +196,9 @@ class Engine {
     // ---- 設定画面から ----
 
     /** 登録した単語。{読み, 表記, 種類} */
+    /** 打ち直しの記録。 */
+    static java.io.File slips(Context c) { return new java.io.File(c.getFilesDir(), "slips.tsv"); }
+
     List<String[]> words() { return rows("U", 3); }
     /** 覚えた言葉。{読み, 表記} */
     List<String[]> learned() { return rows("H", 2); }

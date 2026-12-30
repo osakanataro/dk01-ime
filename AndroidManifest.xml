@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="lab.dk01.ime" android:versionCode="4" android:versionName="0.1-is01.3">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="lab.dk01.ime" android:versionCode="5" android:versionName="0.1-is01.4">
   <uses-sdk android:minSdkVersion="4" android:targetSdkVersion="4"/>
   <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
   <application android:label="DK日本語入力" android:icon="@drawable/icon">

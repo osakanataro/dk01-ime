@@ -14,7 +14,7 @@ import java.util.*;
 
 /** 設定画面。矢印と Enter と「戻る」だけで使える。 */
 public class Setup extends Activity {
-    private static final int BACK = 0xFF101418, SUB = 0xFF8A99A8, TOP = 0, WORDS = 1, LEARNED = 2, KEYS = 3;
+    private static final int BACK = 0xFF101418, SUB = 0xFF8A99A8, TOP = 0, WORDS = 1, LEARNED = 2, KEYS = 3, SLIPS = 4;
 
     private static class Row { String title, sub, key = ""; Runnable run; Row(String t, String s, Runnable r) { title = t; sub = s; run = r; } }
 
@@ -105,7 +105,8 @@ public class Setup extends Activity {
     private void go(int to) {
         page = to;
         filter.setText("");
-        filter.setVisibility(to == WORDS || to == LEARNED ? View.VISIBLE : View.GONE);
+        filter.setHint(to == SLIPS ? "絞り込む(キー)" : "絞り込む(読みか表記)");
+        filter.setVisibility(to == WORDS || to == LEARNED || to == SLIPS ? View.VISIBLE : View.GONE);
         load(to == TOP ? place : 0);
     }
 
@@ -114,12 +115,17 @@ public class Setup extends Activity {
         final int me = ++turn;
         engine.work.post(new Runnable() { public void run() {
             final List<String[]> w = engine.words(), h = engine.learned();
-            ui.post(new Runnable() { public void run() { if (me == turn) fill(w, h, select); } });
+            final List<Slips.Slip> s = slips();
+            ui.post(new Runnable() { public void run() { if (me == turn) fill(w, h, s, select); } });
         }});
-        if (page == TOP) fill(null, null, select);
+        if (page == TOP) fill(null, null, null, select);
     }
 
-    private void fill(List<String[]> w, List<String[]> h, int select) {
+    private List<Slips.Slip> slips() {
+        try { return Slips.load(Engine.slips(this)); } catch (IOException e) { android.util.Log.w("dkime", "打ち直しの記録を読めない", e); return null; }
+    }
+
+    private void fill(List<String[]> w, List<String[]> h, List<Slips.Slip> p, int select) {
         all = new ArrayList<Row>();
         String bad = engine.state;
         if (page == TOP) {
@@ -128,6 +134,9 @@ public class Setup extends Activity {
             all.add(new Row("単語を登録する", "", new Runnable() { public void run() { edit(null, null, false); } }));
             all.add(page("登録した単語を見る・直す・消す", w == null ? "" : w.size() + " 件", WORDS));
             all.add(page("覚えた言葉を見る・忘れる", h == null ? "" : h.size() + " 件", LEARNED));
+            int times = 0;
+            if (p != null) for (Slips.Slip s : p) times += s.count;
+            all.add(page("打ち直しの記録を見る", p == null ? "" : times + " 回", SLIPS));
             all.add(flip("予測を出す", "guess", true, "出す", "出さない"));
             all.add(flip("使った言葉を覚える", "study", true, "覚える", "覚えない"));
             all.add(flip("空白キーで入る空白", "narrow", false, "半角", "全角"));
@@ -150,6 +159,18 @@ public class Setup extends Activity {
             title.setText("覚えた言葉" + (h == null ? "" : "　" + h.size() + " 件"));
             note.setText(bad != null ? bad : "新しく使った順　Enter で忘れる・登録する　「戻る」で前の画面");
             if (h != null) for (final String[] x : h) all.add(word(x, new Runnable() { public void run() { learned(x); } }, ""));
+        } else if (page == SLIPS) {
+            title.setText("打ち直しの記録　" + (p == null ? "読めませんでした" : Slips.summary(p)));
+            note.setText("消して打ち直してから確定したキー。直前の 1 つも含む。変換や予測には使わない");
+            all.add(new Row("SD カードに書き出す", "", new Runnable() { public void run() { exportSlips(); } }));
+            all.add(new Row("記録をすべて消す", "", new Runnable() { public void run() { forgetSlips(); } }));
+            java.text.SimpleDateFormat day = new java.text.SimpleDateFormat("M/d");
+            if (p != null) for (Slips.Slip s : p) {
+                String a = s.before + s.typed, b = s.before + s.meant;
+                Row r = new Row((a.length() == 0 ? "（なし）" : a) + " → " + (b.length() == 0 ? "（なし）" : b) + (s.likely ? "　修正の候補" : ""), Slips.KINDS[s.kind()] + "　" + s.count + " 回　" + day.format(new Date(s.last * 1000)), null);
+                r.key = a + "\n" + b;
+                all.add(r);
+            }
         } else {
             title.setText("キーの一覧");
             note.setText("「戻る」で前の画面");
@@ -258,10 +279,33 @@ public class Setup extends Activity {
     private void edit2(final String[] x) { ask(new Job() { public String run() { return engine.add(x[0], x[1], false) ? "「" + x[1] + "」を登録しました" : "登録できませんでした"; } }); }
 
     private void forgetAll() {
-        new AlertDialog.Builder(this).setTitle("覚えた言葉をすべて忘れますか?").setMessage("登録した単語は残ります。忘れたものは元に戻せません。")
+        new AlertDialog.Builder(this).setTitle("覚えた言葉をすべて忘れますか?").setMessage("打ち直しの記録も一緒に消えます。登録した単語は残ります。忘れたものは元に戻せません。")
             .setPositiveButton("忘れる", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
-                ask(new Job() { public String run() { return engine.forgetAll() ? "すべて忘れました" : "できませんでした"; } });
+                ask(new Job() { public String run() { return engine.forgetAll() & Slips.clear(Engine.slips(Setup.this)) ? "すべて忘れました" : "できませんでした"; } });
             }}).setNegativeButton("やめる", null).show();
+    }
+
+    private void forgetSlips() {
+        new AlertDialog.Builder(this).setTitle("打ち直しの記録をすべて消しますか?").setMessage("元に戻せません。覚えた言葉と登録した単語は残ります。")
+            .setPositiveButton("消す", new DialogInterface.OnClickListener() { public void onClick(DialogInterface d, int w) {
+                ask(new Job() { public String run() { return Slips.clear(Engine.slips(Setup.this)) ? "消しました" : "消せませんでした"; } });
+            }}).setNegativeButton("やめる", null).show();
+    }
+
+    /** キーの組と回数だけで、打った言葉は含まない。 */
+    private void exportSlips() {
+        ask(new Job() { public String run() {
+            List<Slips.Slip> l = slips();
+            if (l == null) return "書き出せませんでした";
+            if (l.isEmpty()) return "記録がまだありません";
+            String name = "osakarukan-records-" + Build.MODEL.replaceAll("[^A-Za-z0-9_-]", "_") + "-" + new java.text.SimpleDateFormat("yyyyMMdd").format(new Date()) + ".txt";
+            try {
+                File f = new File(file().getParentFile(), name);
+                f.getParentFile().mkdirs();
+                Slips.write(f, Slips.export(l));
+                return "dkime/" + name + " に書き出しました";
+            } catch (IOException e) { return "書き出せませんでした: " + e.getMessage(); }
+        }});
     }
 
     /** LICENSE と NOTICE などを build.sh がつなげたもの。 */

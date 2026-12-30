@@ -1,5 +1,6 @@
 package lab.dk01.ime;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 
 /** ローマ字をかなにする。打ちかけの分は rest に残る。 */
@@ -38,18 +39,49 @@ class Romaji {
 
     String rest = "";
 
+    // 打ち直しの記録のために、text の 1 字ずつに、打ったキーを付けておく。「しょ」なら「syo」と空
+    private final ArrayList<String> keys = new ArrayList<String>(), made = new ArrayList<String>();
+
+    private void make(String kana, String typed) { for (int i = 0; i < kana.length(); i++) made.add(i == 0 ? typed : ""); }
+
+    /** text の at に s を入れたことを覚える。type と finish が返したもの以外は、字そのものをキーとみなす。 */
+    void put(int at, String s) {
+        for (int i = 0; i < s.length(); i++) keys.add(at + i, i < made.size() ? made.get(i) : String.valueOf(s.charAt(i)));
+        made.clear();
+    }
+
+    /** text の at の字を消す。「しょ」の「ょ」だけを消したら、残りはキーと対応しなくなる。 */
+    void drop(StringBuilder text, int at) {
+        int a = at, b = at + 1;
+        while (a > 0 && keys.get(a).length() == 0) a--;
+        while (b < keys.size() && keys.get(b).length() == 0) b++;
+        if (b - a > 1) for (int i = a; i < b; i++) keys.set(i, text.substring(i, i + 1));
+        keys.remove(at);
+        text.deleteCharAt(at);
+    }
+
+    void clear() { rest = ""; keys.clear(); made.clear(); }
+
+    /** 今の文字を打つのに使ったキー。 */
+    String typed(int caret) {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < keys.size(); i++) { if (i == caret) s.append(rest); s.append(keys.get(i)); }
+        return caret >= keys.size() ? s.append(rest).toString() : s.toString();
+    }
+
     /** 1 文字を受けて、決まったかなを返す。 */
     String type(char c) {
         rest += c;
+        made.clear();
         StringBuilder out = new StringBuilder();
         while (rest.length() > 0) {
             String k = MAP.get(rest);
-            if (k != null) { out.append(k); rest = ""; break; }
+            if (k != null) { out.append(k); make(k, rest); rest = ""; break; }
             if (HEADS.contains(rest)) break;
             char a = rest.charAt(0);
-            if (rest.length() > 1 && a == 'n') { out.append('ん'); rest = rest.substring(1); }
-            else if (rest.length() > 1 && (a == rest.charAt(1) || a == 't' && rest.charAt(1) == 'c') && a >= 'a' && a <= 'z') { out.append('っ'); rest = rest.substring(1); }
-            else { out.append(sign(a)); rest = rest.substring(1); }   // かなにならない字は、そのまま残す
+            if (rest.length() > 1 && a == 'n') { out.append('ん'); make("ん", "n"); rest = rest.substring(1); }
+            else if (rest.length() > 1 && (a == rest.charAt(1) || a == 't' && rest.charAt(1) == 'c') && a >= 'a' && a <= 'z') { out.append('っ'); make("っ", String.valueOf(a)); rest = rest.substring(1); }
+            else { out.append(sign(a)); make(" ", String.valueOf(a)); rest = rest.substring(1); }   // かなにならない字は、そのまま残す
         }
         return out.toString();
     }
@@ -60,7 +92,7 @@ class Romaji {
      */
     int rub(StringBuilder text, int caret) {
         if (rest.length() > 0) rest = rest.substring(0, rest.length() - 1);
-        else if (caret > 0) text.deleteCharAt(--caret);
+        else if (caret > 0) drop(text, --caret);
         if (rest.length() > 0) return caret;
         int from = caret;
         while (from > 0 && text.charAt(from - 1) >= 'a' && text.charAt(from - 1) <= 'z') from--;
@@ -68,12 +100,15 @@ class Romaji {
         while (from < caret && !HEADS.contains(text.substring(from, caret))) from++;
         rest = text.substring(from, caret);
         text.delete(from, caret);
+        keys.subList(from, caret).clear();
         return from;
     }
 
     /** 打ちかけを閉じる。 */
     String finish() {
         String r = rest.equals("n") ? "ん" : rest;
+        made.clear();
+        if (r.equals("ん")) make(r, "n");
         rest = "";
         return r;
     }

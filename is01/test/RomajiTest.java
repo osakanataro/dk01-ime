@@ -8,9 +8,10 @@ public class RomajiTest {
         int caret = 0;
         for (char c : keys.toCharArray()) {
             if (c == '<') caret = r.rub(text, caret);
-            else { String s = r.type(c); text.insert(caret, s); caret += s.length(); }
+            else { String s = r.type(c); text.insert(caret, s); r.put(caret, s); caret += s.length(); }
         }
         String got = text.substring(0, caret) + r.rest + text.substring(caret);
+        if (keys.indexOf('<') < 0 && !r.typed(caret).equals(keys)) throw new AssertionError(keys + ": typed " + r.typed(caret));
         if (!got.equals(want)) throw new AssertionError(keys + ": want " + want + " got " + got);
     }
     public static void main(String[] a) {
